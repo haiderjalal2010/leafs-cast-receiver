@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<!--
+  Leafs Home Hub 2.6.17 — custom Google Cast receiver.
+
+  What it is: a dependency-free receiver page (apart from the Google
+  Cast SDK) that a Chromecast loads instead of the Default Media
+  Receiver, so the displays show a full-screen event graphic
+  (goal / pregame / five minutes / empty net) with the scorer and
+  score — or the matchup and puck drop — in the bottom-left
+  corner while the horn and announcement play, instead of the
+  small thumbnail + truncated title the Default Media Receiver
+  shows. Same pattern as the prayer hub's receiver (Azan 1.2.43).
+
+  CustomData contract (sent by the Leafs Hub sender in the LOAD
+  request, media.customData):
+      { "imageUrl": "<http://hub-lan-ip:port/images/goal.jpg>",
+        "title":    "<corner text, e.g. 'William Nylander — Leafs 3, MTL 2'>" }
+  The image and audio URLs are local-network HTTP URLs served by
+  the hub laptop's HTTP server; the Chromecast is on the same LAN,
+  so it can fetch them even though this page itself loads over
+  public HTTPS.
+
+  Fallback: if customData is absent, the receiver reads the standard
+  media metadata instead — media.metadata.images[0].url for the
+  picture and media.metadata.title for the corner text. (That is
+  what pychromecast's play_media(title=..., thumb=...) sends.)
+  If neither is present (e.g. an announcement with no graphic),
+  a plain Leafs-blue background is shown and the audio still plays.
+
+  Audio: playback is NOT reimplemented here. The LOAD request is
+  passed through to the PlayerManager untouched, so standard Cast
+  media handling and sender controls (play/pause/stop) keep working.
+  The display code never throws on a missing field and never blocks
+  audio: a failed image load just leaves the blue background.
+
+  Player element (learned live Dec 12, 2026 on the prayer hub):
+  CAF needs a media element to play through. Without one the
+  receiver launches and shows the picture, but playback never
+  starts and the sender sees no PLAYING state — picture up, no
+  sound. So the page carries a hidden <audio> element and binds
+  the SDK to it via CastReceiverOptions.mediaElement, instead of
+  using the built-in <cast-media-player> UI (which would cover
+  our graphic).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Leafs Hub</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #00205b; /* Leafs blue if no image */
+  }
+  /* Full-screen graphic. The <img> is only a preloader; the visible
+     picture is the body background so it always covers the screen. */
+  body {
+    background-color: #00205b;
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
+  }
+  /* Bottom-left corner text (scorer + score / matchup), readable
+     over any graphic. */
+  #title {
+    position: fixed;
+    left: 0;
+    bottom: 0;
+    width: 100%;
+    padding: 72px 48px 40px; /* room for the gradient below */
+    box-sizing: border-box;
+    color: #fff;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-size: 56px;
+    font-weight: 700;
+    line-height: 1.2;
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.6);
+    /* Subtle dark gradient/scrim so the text reads over any image. */
+    background: linear-gradient(to top, rgba(0, 0, 0, 0.65) 0%,
+                                        rgba(0, 0, 0, 0.25) 60%,
+                                        rgba(0, 0, 0, 0) 100%);
+    display: none; /* shown only when there is a title to show */
+  }
+</style>
+</head>
+<body>
+<div id="title"></div>
+<!-- Hidden audio element the Cast SDK plays through (see header). -->
+<audio id="cast-audio-engine" style="display:none"></audio>
+
+<script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var titleEl = document.getElementById('title');
+
+  function showTitle(text) {
+    try {
+      if (text) {
+        titleEl.textContent = String(text);
+        titleEl.style.display = 'block';
+      } else {
+        titleEl.textContent = '';
+        titleEl.style.display = 'none';
+      }
+    } catch (e) { /* never break audio over the display */ }
+  }
+
+  function showImage(url) {
+    try {
+      if (!url) { return; }
+      // Preload first: only swap the background once the image has
+      // actually loaded, so a bad URL never leaves a broken frame
+      // and the blue background stays instead.
+      var img = new Image();
+      img.onload = function () {
+        try { document.body.style.backgroundImage = 'url("' + url + '")'; } catch (e) {}
+      };
+      img.onerror = function () { /* keep blue background, audio unaffected */ };
+      img.src = url;
+    } catch (e) { /* never break audio over the display */ }
+  }
+
+  function applyDisplayData(imageUrl, title) {
+    showImage(imageUrl);
+    showTitle(title);
+  }
+
+  function displayDataFromLoad(loadRequestData) {
+    // Returns { imageUrl, title } or nulls — never throws.
+    var imageUrl = null;
+    var title = null;
+    try {
+      if (!loadRequestData || !loadRequestData.media) { return { imageUrl: null, title: null }; }
+      var media = loadRequestData.media;
+
+      // 1) Preferred: customData contract { imageUrl, title }.
+      var custom = media.customData;
+      if (custom) {
+        if (custom.imageUrl) { imageUrl = custom.imageUrl; }
+        if (custom.title) { title = custom.title; }
+      }
+
+      // 2) Fallback: standard media metadata (what pychromecast
+      //    play_media(title=..., thumb=...) sends).
+      var metadata = media.metadata;
+      if (metadata) {
+        if (!imageUrl && metadata.images && metadata.images.length > 0 &&
+            metadata.images[0] && metadata.images[0].url) {
+          imageUrl = metadata.images[0].url;
+        }
+        if (!title && metadata.title) { title = metadata.title; }
+      }
+    } catch (e) { /* fall through with whatever was found */ }
+    return { imageUrl: imageUrl, title: title };
+  }
+
+  try {
+    var context = cast.framework.CastReceiverContext.getInstance();
+    var playerManager = context.getPlayerManager();
+
+    // Intercept LOAD to read the display data, then let the request
+    // proceed to the player untouched — standard Cast playback and
+    // sender controls (play/pause/stop) keep working as normal.
+    playerManager.setMessageInterceptor(
+      cast.framework.messages.MessageType.LOAD,
+      function (loadRequestData) {
+        try {
+          var data = displayDataFromLoad(loadRequestData);
+          applyDisplayData(data.imageUrl, data.title);
+        } catch (e) { /* display failure must never block audio */ }
+        return loadRequestData;
+      }
+    );
+
+    var options = new cast.framework.CastReceiverOptions();
+    options.mediaElement = document.getElementById('cast-audio-engine');
+    context.start(options);
+  } catch (e) {
+    // If the Cast SDK itself failed to load, there is nothing to
+    // receive — fail silently rather than throwing on the page.
+  }
+})();
+</script>
+</body>
+</html>
