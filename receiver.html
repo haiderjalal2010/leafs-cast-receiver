@@ -1,19 +1,21 @@
 <!DOCTYPE html>
 <!--
-  Leafs Home Hub 2.6.17 — custom Google Cast receiver.
+  Leafs Home Hub 2.6.18 — custom Google Cast receiver.
 
   What it is: a dependency-free receiver page (apart from the Google
   Cast SDK) that a Chromecast loads instead of the Default Media
-  Receiver, so the displays show a full-screen event graphic
-  (goal / pregame / five minutes / empty net) with the scorer and
-  score — or the matchup and puck drop — in the bottom-left
-  corner while the horn and announcement play, instead of the
-  small thumbnail + truncated title the Default Media Receiver
-  shows. Same pattern as the prayer hub's receiver (Azan 1.2.43).
+  Receiver, so the displays show a full-screen animated event
+  video loop (2.6.18; every announcement type has one) over a
+  still graphic, with the scorer and score — or the matchup and
+  puck drop — in the bottom-left corner while the horn and
+  announcement play, instead of the small thumbnail + truncated
+  title the Default Media Receiver shows. Same pattern as the
+  prayer hub's receiver (Azan 1.2.43).
 
   CustomData contract (sent by the Leafs Hub sender in the LOAD
   request, media.customData):
       { "imageUrl": "<http://hub-lan-ip:port/images/goal.jpg>",
+        "videoUrl": "<http://hub-lan-ip:port/videos/goal.mp4>",
         "title":    "<corner text, e.g. 'William Nylander — Leafs 3, MTL 2'>" }
   The image and audio URLs are local-network HTTP URLs served by
   the hub laptop's HTTP server; the Chromecast is on the same LAN,
@@ -32,6 +34,17 @@
   media handling and sender controls (play/pause/stop) keep working.
   The display code never throws on a missing field and never blocks
   audio: a failed image load just leaves the blue background.
+
+  Video (2.6.18): a muted, looping <video> sits full-screen above
+  the still image and below the corner title. It is decoration
+  only — audio never waits for it. If the clip fails to load or
+  play, the video layer hides and the still image shows (2.6.17
+  behaviour). The video follows the announcement audio: it plays
+  while audio plays and pauses (settles on its current frame) when
+  audio pauses or ends, so it never loops forever on a display
+  after the announcement. A new LOAD with a different videoUrl
+  swaps the clip; the same videoUrl keeps playing without a
+  restart (horn track then voice track share one visual).
 
   Player element (learned live Dec 12, 2026 on the prayer hub):
   CAF needs a media element to play through. Without one the
@@ -66,6 +79,17 @@
   }
   /* Bottom-left corner text (scorer + score / matchup), readable
      over any graphic. */
+  /* Muted background video loop (2.6.18), above the still image,
+     below the corner title. Hidden until it can actually play. */
+  #bg-video {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: none;
+  }
   #title {
     position: fixed;
     left: 0;
@@ -88,6 +112,7 @@
 </style>
 </head>
 <body>
+<video id="bg-video" muted loop playsinline preload="auto"></video>
 <div id="title"></div>
 <!-- Hidden audio element the Cast SDK plays through (see header). -->
 <audio id="cast-audio-engine" style="display:none"></audio>
@@ -98,6 +123,9 @@
   'use strict';
 
   var titleEl = document.getElementById('title');
+  var videoEl = document.getElementById('bg-video');
+  var audioEl = document.getElementById('cast-audio-engine');
+  var currentVideoUrl = null;
 
   function showTitle(text) {
     try {
@@ -126,24 +154,81 @@
     } catch (e) { /* never break audio over the display */ }
   }
 
-  function applyDisplayData(imageUrl, title) {
+  function hideVideo() {
+    try {
+      videoEl.pause();
+      videoEl.style.display = 'none';
+    } catch (e) { /* still image remains */ }
+  }
+
+  function showVideo(url) {
+    try {
+      if (!url) {
+        currentVideoUrl = null;
+        hideVideo();
+        try { videoEl.removeAttribute('src'); videoEl.load(); } catch (e) {}
+        return;
+      }
+      if (url === currentVideoUrl) {
+        // Same visual as the previous track (horn -> voice): keep
+        // it running; the audio 'play' handler resumes it if the
+        // between-tracks pause settled it.
+        return;
+      }
+      currentVideoUrl = url;
+      videoEl.style.display = 'none'; // still image until it plays
+      videoEl.src = url;
+      var p = videoEl.play();
+      if (p && p.catch) { p.catch(function () { hideVideo(); }); }
+    } catch (e) { hideVideo(); }
+  }
+
+  // Reveal the video only once frames are actually flowing; any
+  // error leaves the still image up and audio untouched.
+  try {
+    videoEl.addEventListener('playing', function () {
+      try { videoEl.style.display = 'block'; } catch (e) {}
+    });
+    videoEl.addEventListener('error', hideVideo);
+    // Follow the announcement audio: play together, settle
+    // (pause on the current frame) when audio pauses or ends.
+    audioEl.addEventListener('play', function () {
+      try {
+        if (currentVideoUrl) {
+          var p = videoEl.play();
+          if (p && p.catch) { p.catch(function () { hideVideo(); }); }
+        }
+      } catch (e) { hideVideo(); }
+    });
+    audioEl.addEventListener('pause', function () {
+      try { videoEl.pause(); } catch (e) {}
+    });
+    audioEl.addEventListener('ended', function () {
+      try { videoEl.pause(); } catch (e) {}
+    });
+  } catch (e) { /* display only; never break audio */ }
+
+  function applyDisplayData(imageUrl, title, videoUrl) {
     showImage(imageUrl);
     showTitle(title);
+    showVideo(videoUrl);
   }
 
   function displayDataFromLoad(loadRequestData) {
-    // Returns { imageUrl, title } or nulls — never throws.
+    // Returns { imageUrl, title, videoUrl } or nulls — never throws.
     var imageUrl = null;
     var title = null;
+    var videoUrl = null;
     try {
-      if (!loadRequestData || !loadRequestData.media) { return { imageUrl: null, title: null }; }
+      if (!loadRequestData || !loadRequestData.media) { return { imageUrl: null, title: null, videoUrl: null }; }
       var media = loadRequestData.media;
 
-      // 1) Preferred: customData contract { imageUrl, title }.
+      // 1) Preferred: customData contract { imageUrl, title, videoUrl }.
       var custom = media.customData;
       if (custom) {
         if (custom.imageUrl) { imageUrl = custom.imageUrl; }
         if (custom.title) { title = custom.title; }
+        if (custom.videoUrl) { videoUrl = custom.videoUrl; }
       }
 
       // 2) Fallback: standard media metadata (what pychromecast
@@ -157,7 +242,7 @@
         if (!title && metadata.title) { title = metadata.title; }
       }
     } catch (e) { /* fall through with whatever was found */ }
-    return { imageUrl: imageUrl, title: title };
+    return { imageUrl: imageUrl, title: title, videoUrl: videoUrl };
   }
 
   try {
@@ -172,7 +257,7 @@
       function (loadRequestData) {
         try {
           var data = displayDataFromLoad(loadRequestData);
-          applyDisplayData(data.imageUrl, data.title);
+          applyDisplayData(data.imageUrl, data.title, data.videoUrl);
         } catch (e) { /* display failure must never block audio */ }
         return loadRequestData;
       }
