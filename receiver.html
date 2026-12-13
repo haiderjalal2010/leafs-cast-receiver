@@ -109,6 +109,13 @@
                                         rgba(0, 0, 0, 0) 100%);
     display: none; /* shown only when there is a title to show */
   }
+  /* Keep the framework's injected touch-controls overlay hidden so
+     the full-screen video shows immediately (same fix as the Azan
+     Hub receiver, learned live Dec 12, 2026). Trade-off: tap-to-
+     pause on the display no longer works; voice and Google Home do. */
+  touch-controls {
+    display: none !important;
+  }
 </style>
 </head>
 <body>
